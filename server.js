@@ -174,13 +174,21 @@ app.post('/api/groups', auth, (req, res) => {
   if (!name || !name.trim()) return res.status(400).json({ error: 'Укажите название группы' });
   const data = store.get();
   const id = crypto.randomUUID();
-  const generalChannelId = crypto.randomUUID();
+
+  const textNames = ['общий-чат', 'болталка', 'мемы'];
+  const voiceNames = ['Общий голосовой', 'Игровая комната', 'Кинотеатр'];
+
+  const channels = [
+    ...textNames.map(n => ({ id: crypto.randomUUID(), name: n, type: 'text' })),
+    ...voiceNames.map(n => ({ id: crypto.randomUUID(), name: n, type: 'voice' }))
+  ];
+
   data.groups[id] = {
     id,
     name,
     ownerUsername: req.username,
     members: [req.username],
-    channels: [{ id: generalChannelId, name: 'general' }]
+    channels
   };
   store.save();
   res.json(data.groups[id]);
@@ -214,11 +222,11 @@ app.post('/api/groups/:id/invite', auth, (req, res) => {
 });
 
 app.post('/api/groups/:id/channels', auth, (req, res) => {
-  const { name } = req.body || {};
+  const { name, type } = req.body || {};
   const data = store.get();
   const group = data.groups[req.params.id];
   if (!group || !group.members.includes(req.username)) return res.status(404).json({ error: 'Группа не найдена' });
-  const channel = { id: crypto.randomUUID(), name };
+  const channel = { id: crypto.randomUUID(), name, type: type === 'voice' ? 'voice' : 'text' };
   group.channels.push(channel);
   store.save();
   res.json(channel);
@@ -248,6 +256,34 @@ app.post('/api/channels/:id/messages', auth, (req, res) => {
 });
 
 // ---------------- SOCKET.IO: присутствие (онлайн/оффлайн) ----------------
+
+// channelId -> Set(username) — кто сейчас в голосовом канале (не сохраняется в файл, только в памяти)
+const voiceParticipants = new Map();
+
+function voiceRoomList(channelId) {
+  return Array.from(voiceParticipants.get(channelId) || []);
+}
+
+function findGroupByChannel(channelId) {
+  const data = store.get();
+  return Object.values(data.groups).find(g => g.channels.some(c => c.id === channelId));
+}
+
+function broadcastVoiceParticipants(channelId) {
+  const group = findGroupByChannel(channelId);
+  if (!group) return;
+  const participants = voiceRoomList(channelId);
+  group.members.forEach(m => emitToUser(m, 'voice:participants', { channelId, participants }));
+}
+
+function leaveAllVoiceRooms(username) {
+  for (const [channelId, set] of voiceParticipants.entries()) {
+    if (set.has(username)) {
+      set.delete(username);
+      broadcastVoiceParticipants(channelId);
+    }
+  }
+}
 
 function emitToUser(username, event, payload) {
   const sockets = onlineSockets.get(username);
@@ -304,11 +340,36 @@ io.on('connection', (socket) => {
     }
   });
 
+  socket.on('voice:join', ({ channelId }) => {
+    const group = findGroupByChannel(channelId);
+    if (!group || !group.members.includes(username)) return;
+    if (!voiceParticipants.has(channelId)) voiceParticipants.set(channelId, new Set());
+    voiceParticipants.get(channelId).add(username);
+    broadcastVoiceParticipants(channelId);
+  });
+
+  socket.on('voice:leave', ({ channelId }) => {
+    const set = voiceParticipants.get(channelId);
+    if (set) {
+      set.delete(username);
+      broadcastVoiceParticipants(channelId);
+    }
+  });
+
+  socket.on('voice:signal', ({ channelId, to, data }) => {
+    const set = voiceParticipants.get(channelId);
+    if (!set || !set.has(username) || !set.has(to)) return; // оба должны реально быть в комнате
+    emitToUser(to, 'voice:signal', { channelId, from: username, data });
+  });
+
   socket.on('disconnect', () => {
     const set = onlineSockets.get(username);
     if (set) {
       set.delete(socket.id);
-      if (set.size === 0) onlineSockets.delete(username);
+      if (set.size === 0) {
+        onlineSockets.delete(username);
+        leaveAllVoiceRooms(username);
+      }
     }
     broadcastPresence(username);
   });
